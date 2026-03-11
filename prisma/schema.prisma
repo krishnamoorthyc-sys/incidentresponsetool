@@ -1,0 +1,272 @@
+// Incident Response Management Tool - Prisma Schema
+// Business rules: P0/P1 incidents, SLA, RACI, lifecycle, closure requirements
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============ Auth & RBAC ============
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  passwordHash  String   @map("password_hash")
+  name          String
+  roleId        String   @map("role_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  role       Role    @relation(fields: [roleId], references: [id])
+  assignments IncidentAssignment[]
+  timelineEntries TimelineEntry[] @relation("TimelineAuthor")
+  handoffsGiven Handoff[] @relation("HandoffFrom")
+  handoffsReceived Handoff[] @relation("HandoffTo")
+  correctiveActions CorrectiveAction[]
+  auditLogs   AuditLog[]
+  incidentsCreated Incident[] @relation("IncidentCreatedBy")
+  incidentsAsSIC   Incident[] @relation("IncidentSIC")
+  incidentsResolved Incident[] @relation("IncidentResolvedBy")
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique // Admin, SIC, OCE, Comms Lead, Stakeholder, Product Manager, Support Agent
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  users User[]
+}
+
+// ============ Incidents ============
+model Incident {
+  id                String   @id @default(cuid())
+  title             String
+  description       String?
+  severity          String   // P0, P1, S2, S3, S4
+  priority          String?  // Critical, High, Medium, Low
+  status            String   // Reported, Assessing, Declared, Investigating, Mitigating, Monitoring, Resolved, Closed, PIR Pending, PIR Completed
+  multiCustomerImpact Boolean @default(false) @map("multi_customer_impact") // if true + P1 -> auto P0
+  startTime         DateTime @map("start_time")
+  declaredTime      DateTime? @map("declared_time") // when P0/P1 declared by SIC
+  resolvedTime      DateTime? @map("resolved_time")
+  closedTime        DateTime? @map("closed_time")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+  createdById       String?  @map("created_by_id")
+  sicId             String?  @map("sic_id") // Support Incident Commander
+  resolvedById      String?  @map("resolved_by_id")
+
+  createdBy  User?   @relation("IncidentCreatedBy", fields: [createdById], references: [id])
+  sic        User?   @relation("IncidentSIC", fields: [sicId], references: [id])
+  resolvedBy User?   @relation("IncidentResolvedBy", fields: [resolvedById], references: [id])
+  impacts          IncidentImpact[]
+  assignments      IncidentAssignment[]
+  timelineEntries  TimelineEntry[]
+  communications  Communication[]
+  verificationChecklist VerificationChecklist?
+  handoffs        Handoff[]
+  pir             PIR?
+  slaRecords      SLARecord[]
+  auditLogs       AuditLog[]
+}
+
+model IncidentImpact {
+  id          String   @id @default(cuid())
+  incidentId  String   @map("incident_id")
+  customerId  String?  @map("customer_id")
+  systemId    String?  @map("system_id")
+  impactSummary String? @map("impact_summary")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  customer CustomerAccount? @relation(fields: [customerId], references: [id])
+  system   SystemComponent? @relation(fields: [systemId], references: [id])
+}
+
+model IncidentAssignment {
+  id         String   @id @default(cuid())
+  incidentId String   @map("incident_id")
+  userId     String   @map("user_id")
+  role       String   // SIC, OCE, Comms Lead, etc.
+  assignedAt DateTime @default(now()) @map("assigned_at")
+  acknowledgedAt DateTime? @map("acknowledged_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ============ Timeline / War Room ============
+model TimelineEntry {
+  id          String   @id @default(cuid())
+  incidentId  String   @map("incident_id")
+  authorId    String?  @map("author_id")
+  eventType   String   @map("event_type") // declaration, paging_triggered, war_room_opened, root_cause_update, mitigation_update, internal_comm_sent, external_comm_sent, verification_complete, resolved, closed, pir_created
+  content     String?
+  metadata    Json?    // optional structured data
+  isAdminEdit Boolean  @default(false) @map("is_admin_edit") // audit: immutable except admin corrections
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  author   User?    @relation("TimelineAuthor", fields: [authorId], references: [id])
+}
+
+// ============ Communications ============
+model Communication {
+  id            String   @id @default(cuid())
+  incidentId    String   @map("incident_id")
+  type          String   // internal_update, customer_initial, customer_status, resolution, rca_delivery
+  channel       String   // slack, email
+  subject       String?
+  body          String   @db.Text
+  sentAt        DateTime? @map("sent_at")
+  scheduledFor  DateTime? @map("scheduled_for")
+  templateId    String?  @map("template_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+  createdById   String?  @map("created_by_id")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+}
+
+// ============ Resolution Verification ============
+model VerificationChecklist {
+  id                    String   @id @default(cuid())
+  incidentId            String   @unique @map("incident_id")
+  fixDeployed           Boolean  @default(false) @map("fix_deployed")
+  technicalMetricsGreen Boolean  @default(false) @map("technical_metrics_green")
+  endUserVerification   Boolean  @default(false) @map("end_user_verification")
+  rollbackPlanLogged    Boolean  @default(false) @map("rollback_plan_logged")
+  stability15Min        Boolean  @default(false) @map("stability_15_min")
+  completedAt           DateTime? @map("completed_at")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+}
+
+// ============ Handoff ============
+model Handoff {
+  id                    String   @id @default(cuid())
+  incidentId            String   @map("incident_id")
+  fromUserId            String   @map("from_user_id")
+  toUserId              String   @map("to_user_id")
+  handoffType           String   @map("handoff_type") // SIC, OCE
+  confirmedRootCause    String?  @map("confirmed_root_cause") @db.Text
+  activeMitigation      String?  @map("active_mitigation") @db.Text
+  nextUpdateTime        DateTime? @map("next_update_time")
+  systemStability       String?  @map("system_stability") @db.Text
+  riskyChangesRollbacks String?  @map("risky_changes_rollbacks") @db.Text
+  outstandingQuestions  String?  @map("outstanding_questions") @db.Text
+  acknowledgedAt        DateTime? @map("acknowledged_at")
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  fromUser User     @relation("HandoffFrom", fields: [fromUserId], references: [id])
+  toUser   User     @relation("HandoffTo", fields: [toUserId], references: [id])
+}
+
+// ============ PIR / RCA ============
+model PIR {
+  id                  String   @id @default(cuid())
+  incidentId          String   @unique @map("incident_id")
+  incidentSummary     String?  @map("incident_summary") @db.Text
+  incidentTimeline    String?  @map("incident_timeline") @db.Text
+  rootCause           String?  @map("root_cause") @db.Text
+  contributingFactors String?  @map("contributing_factors") @db.Text
+  correctiveActions   String?  @map("corrective_actions_summary") @db.Text
+  lessonsLearned      String?  @map("lessons_learned") @db.Text
+  draftDueAt          DateTime @map("draft_due_at") // 48h from resolve
+  rcaDueAt            DateTime @map("rca_due_at") // 3 business days
+  meetingDueAt        DateTime @map("meeting_due_at") // 5 working days
+  signOffDueAt        DateTime @map("sign_off_due_at") // 10 working days
+  draftCompletedAt    DateTime? @map("draft_completed_at")
+  rcaSentAt           DateTime? @map("rca_sent_at")
+  meetingHeldAt      DateTime? @map("meeting_held_at")
+  signedOffAt        DateTime? @map("signed_off_at")
+  status              String   // draft, rca_pending, meeting_pending, sign_off_pending, completed
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  incident          Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  correctiveActionsList CorrectiveAction[]
+}
+
+model CorrectiveAction {
+  id          String   @id @default(cuid())
+  pirId       String   @map("pir_id")
+  assigneeId  String?  @map("assignee_id")
+  description String   @db.Text
+  dueDate     DateTime @map("due_date")
+  status      String   // Open, In Progress, Done
+  completedAt DateTime? @map("completed_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  pir     PIR  @relation(fields: [pirId], references: [id], onDelete: Cascade)
+  assignee User? @relation(fields: [assigneeId], references: [id])
+}
+
+// ============ SLA ============
+model SLARecord {
+  id              String   @id @default(cuid())
+  incidentId      String   @map("incident_id")
+  severity        String
+  responseDueAt   DateTime @map("response_due_at")
+  resolutionDueAt DateTime @map("resolution_due_at")
+  respondedAt     DateTime? @map("responded_at")
+  resolvedAt      DateTime? @map("resolved_at")
+  responseBreached Boolean @default(false) @map("response_breached")
+  resolutionBreached Boolean @default(false) @map("resolution_breached")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+}
+
+// ============ Reference Data ============
+model SystemComponent {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  impacts IncidentImpact[]
+}
+
+model CustomerAccount {
+  id        String   @id @default(cuid())
+  name      String
+  tier      String?  // enterprise, standard, etc.
+  createdAt DateTime @default(now()) @map("created_at")
+
+  impacts IncidentImpact[]
+}
+
+// ============ Templates ============
+model CommunicationTemplate {
+  id          String   @id @default(cuid())
+  name        String
+  type        String   // internal_update, customer_initial, customer_status, resolution, rca_delivery
+  subject     String?
+  body        String   @db.Text
+  variables   Json     // ["incidentTitle", "incidentId", ...] for UI
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+}
+
+// ============ Audit ============
+model AuditLog {
+  id         String   @id @default(cuid())
+  entityType String   @map("entity_type") // Incident, Communication, etc.
+  entityId   String   @map("entity_id")
+  userId     String?  @map("user_id")
+  action     String
+  field      String?
+  oldValue   String?  @map("old_value") @db.Text
+  newValue   String?  @map("new_value") @db.Text
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id])
+}
